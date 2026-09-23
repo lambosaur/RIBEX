@@ -29,6 +29,44 @@ APIroot_InterPro = "https://www.ebi.ac.uk:443/interpro/api/"
 APIroot_MobiDB = "https://mobidb.org/api/"
 
 
+def get_json_with_retry(url, attempts=6, timeout=30, backoffSeconds=3):
+    """GET a URL and decode JSON, retrying on transient failures.
+
+    Under concurrency these APIs throttle by returning HTTP 200 with an empty or
+    HTML body rather than a 4xx/5xx, so checking status_code alone is not enough --
+    the decode itself has to be the thing that is retried. Same pattern as
+    download_data_original.get_json_with_retry, which documents the behaviour for
+    the bulk endpoints; the per-protein calls here need it just as much.
+
+    Returns the decoded object, or the status code (int) when the server gives a
+    definite non-200, which is what the callers already expect.
+    """
+    lastBody = None
+    for attempt in range(attempts):
+        try:
+            ret = requests.get(url, timeout=timeout)
+            if ret.status_code != 200:
+                return ret.status_code
+            return json.loads(ret.text)
+        except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
+            lastBody = locals().get("ret", None)
+            lastBody = "" if lastBody is None else lastBody.text[:200]
+            if attempt == attempts - 1:
+                # Do NOT raise: this runs inside a multiprocessing Pool.map over tens
+                # of thousands of proteins, and raising kills the entire job for one
+                # bad accession. Callers already treat an int return as an error code
+                # and skip that protein, so degrade to that.
+                log(
+                    f"get_json_with_retry: giving up after {attempts} attempts\n"
+                    f"\turl:  {url}\n"
+                    f"\terr:  {type(e).__name__}: {e}\n"
+                    f"\tbody: {lastBody!r}"
+                )
+                return 599  # synthetic "unavailable"; not a real HTTP status
+            # exponential backoff: a throttled server needs more than a fixed pause
+            time.sleep(backoffSeconds * (2 ** attempt))
+
+
 # represents a file that has request answers store
 # trades network load against file system load (which is normally a speedup)
 class Cache:
@@ -133,12 +171,12 @@ def getAnnotations_InterPro(IPR_Annotation_Accession, IPR_Annotation_Cache):
     output = IPR_Annotation_Cache.get(IPR_Annotation_Accession)
     if output == None:  # no entry found in cache
         url = APIroot + f"entry/interpro/{IPR_Annotation_Accession}"  # gets us the domain specific information
-        ret = requests.get(url)
-        if ret.status_code == 200:
-            IPR_info = json.loads(ret.text)
-            # plog(d)
-        else:
-            log(f"getAnnotations_InterPro({IPR_Annotation_Accession}): WARNING: HTTP ERROR: {ret}")
+        IPR_info = get_json_with_retry(url)
+        if isinstance(IPR_info, int):
+            # Return the error code instead of falling through and indexing an int:
+            # the caller's `type(output) == int` branch already means "skip this one".
+            log(f"getAnnotations_InterPro({IPR_Annotation_Accession}): WARNING: HTTP ERROR: {IPR_info}")
+            return IPR_info
 
         # get domain type (binding or not)
         go_terms = IPR_info["metadata"]["go_terms"]
@@ -154,16 +192,17 @@ def getAnnotations_InterPro(IPR_Annotation_Accession, IPR_Annotation_Cache):
         # get familiy name
         familyAccession = IPR_info["metadata"]["hierarchy"]["accession"]
         url = APIroot + f"entry/interpro/{familyAccession}"  # gets us the family domain specific informations
-        ret = requests.get(url)
-        if ret.status_code == 200:
-            IPR_info_family = json.loads(ret.text)
-            # plog(d)
-        else:
+        IPR_info_family = get_json_with_retry(url)
+        if isinstance(IPR_info_family, int):
+            # The family lookup is cosmetic (it only supplies a display name), so a
+            # failure here should not discard the domain we already resolved.
             log(
-                f"getAnnotations_InterPro({IPR_Annotation_Accession}): WARNING: Getting name for family {familyAccession}\t HTTP ERROR: {ret}"
+                f"getAnnotations_InterPro({IPR_Annotation_Accession}): WARNING: Getting name for family {familyAccession}\t HTTP ERROR: {IPR_info_family}"
             )
-        name = IPR_info_family["metadata"]["name"]["short"]
-        fam_ty = IPR_info_family["metadata"]["type"]
+            name, fam_ty = sName, ty
+        else:
+            name = IPR_info_family["metadata"]["name"]["short"]
+            fam_ty = IPR_info_family["metadata"]["type"]
         if fam_ty != ty:
             RuntimeError(
                 "For accession {IPR_Acession} ({sName}), ty is {ty}, but for family accession {familyAccession} ({name}), ty is {fam_ty}"
@@ -194,11 +233,9 @@ def getProtein_InterPro(ID, IPR_Annotation_Cache, IPR_Protein_Cache, IPR_Protein
     if output == None:  # not in cache
         # url = root+f"protein/reviewed/{accession}"
         url = APIroot + f"protein/uniprot/{ID}/entry/interpro" # gets us the domains and the sequence
-        ret = requests.get(url)
-        if ret.status_code == 200:
-            d = json.loads(ret.text)
-        else:
-            return ret.status_code
+        d = get_json_with_retry(url)
+        if isinstance(d, int):
+            return d
        
         # Get annotations via entries_url (InterPro now returns a summary + link)
         annotations = []
@@ -216,10 +253,9 @@ def getProtein_InterPro(ID, IPR_Annotation_Cache, IPR_Protein_Cache, IPR_Protein
 
         next_url = entries_url
         while next_url:
-            r = requests.get(next_url, timeout=30)
-            if r.status_code != 200:
-                raise RuntimeError(f"InterPro entries fetch failed: {r.status_code} {next_url}")
-            j = r.json()
+            j = get_json_with_retry(next_url)
+            if isinstance(j, int):
+                raise RuntimeError(f"InterPro entries fetch failed: {j} {next_url}")
             for item in j.get("results", []):
                 md = item.get("metadata", {})
                 acc = md.get("accession")
@@ -278,15 +314,34 @@ def getIDR_MobiDB(uniprodID, MobiDB_Cache,taxonID):
     output = MobiDB_Cache.get(uniprodID)
     if output == None:  # not found in cache
         url = APIroot + f"download?format=json&projection=prediction-disorder-mobidb_lite&acc={uniprodID}&ncbi_taxon_id={taxonID}"
+        # The original loop only retried ConnectTimeout, and only checked status_code.
+        # Under concurrency MobiDB also throttles by answering 200 with a non-JSON
+        # body, which crashed the whole worker pool at the json.loads below. An EMPTY
+        # body is different: it legitimately means "accession not in the database",
+        # so only a non-empty body that fails to parse is worth retrying.
         ret = None
-        while ret == None:
+        attempts = 6
+        for attempt in range(attempts):
             try:
-                ret = requests.get(url)
-            except requests.exceptions.ConnectTimeout as e:
-                log(f"MobiDB_getIDR({uniprodID}): WARNING: API ERROR -> trying again after 5 seconds.")
+                ret = requests.get(url, timeout=30)
+            except requests.exceptions.RequestException:
+                log(f"MobiDB_getIDR({uniprodID}): WARNING: API ERROR -> retrying.")
                 ret = None
-                time.sleep(5)  # np.random.rand()*5) #sleep between 0 and X seconds
-                # -> should reduce server load and therfore increase response rate
+                time.sleep(5 * (2 ** attempt))
+                continue
+            if ret.status_code != 200 or ret.text == "":
+                break
+            try:
+                json.loads(ret.text)
+                break
+            except json.JSONDecodeError:
+                log(f"MobiDB_getIDR({uniprodID}): WARNING: non-JSON body -> retrying.")
+                ret = None
+                time.sleep(5 * (2 ** attempt))
+        if ret is None:
+            raise RuntimeError(
+                f"MobiDB_getIDR({uniprodID}): no valid response after {attempts} attempts"
+            )
 
         if ret.status_code == 200:
             if ret.text == "":

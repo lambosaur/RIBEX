@@ -26,7 +26,6 @@ from typing import List, Sequence, Tuple
 import numpy as np
 import pandas as pd
 import torch
-import torch_scatter
 import tqdm
 from torch_geometric.data import Data
 from torch_geometric.utils import spmm
@@ -36,6 +35,19 @@ from scripts.initialize import DATA_ORIGINAL, DATA_SETS, initialize  # noqa: E40
 
 
 initialize(__file__)
+
+def _scatter_sum(src: torch.Tensor, index: torch.Tensor, dim_size: int) -> torch.Tensor:
+    """Sum `src` into `dim_size` bins given by the 1-D `index`.
+
+    Replaces this module's only use of torch_scatter, which was two calls of
+    scatter(..., reduce="sum"). torch_scatter is a compiled extension that must be
+    built against the exact torch/CUDA build in use -- a heavy and fragile
+    dependency for what native index_add_ does directly.
+    """
+    out = torch.zeros(dim_size, dtype=src.dtype, device=src.device)
+    out.index_add_(0, index, src)
+    return out
+
 
 logger = logging.getLogger(__name__)
 if not logger.handlers:
@@ -156,11 +168,11 @@ def page_rank(
     edge_index = data.edge_index
     edge_weight = data.edge_weight
 
-    row_sums = torch_scatter.scatter(edge_weight, edge_index[1], dim=0, dim_size=num_nodes, reduce="sum")
+    row_sums = _scatter_sum(edge_weight, edge_index[1], num_nodes)
     edge_weight = edge_weight / row_sums[edge_index[1]]
     dangling_nodes = torch.where(row_sums == 0)[0]
 
-    normalized_row_sums = torch_scatter.scatter(edge_weight, edge_index[1], dim=0, dim_size=num_nodes, reduce="sum")
+    normalized_row_sums = _scatter_sum(edge_weight, edge_index[1], num_nodes)
     normalized_row_sums[dangling_nodes] = 1
     if not torch.allclose(normalized_row_sums, torch.ones(num_nodes, device=device), atol=1e-3):
         raise RuntimeError("Edge weights did not normalize correctly for PageRank.")
@@ -251,7 +263,23 @@ def build_graph(
 
     logger.info("Retained %d STRING interaction rows after filtering.", len(df_ppi))
 
-    node_names = pd.Index(df_ppi["protein1"].astype(str)).union(pd.Index(df_ppi["protein2"].astype(str))).to_numpy()
+    # pd.Index.union performs a MULTISET union when both operands contain duplicates,
+    # which they always do here (one row per interaction, each protein appearing in
+    # many of them). The original expression therefore never deduplicated: it produced
+    # one "node" per edge endpoint -- 881,166 nodes for a graph of 881,166 edges,
+    # against the ~19.6k proteins human STRING actually contains. node_to_index then
+    # kept only each name's last occurrence, so the adjacency matrix was both enormous
+    # and wrong, and the PageRank loop had 45x more seeds to visit than there are
+    # genes (measured: 434 s/seed, ETA ~102,000 hours).
+    node_names = pd.unique(
+        np.concatenate(
+            [
+                df_ppi["protein1"].astype(str).to_numpy(),
+                df_ppi["protein2"].astype(str).to_numpy(),
+            ]
+        )
+    )
+    node_names.sort()  # deterministic node ordering, as the old union also gave
     node_to_index = {name: idx for idx, name in enumerate(node_names)}
 
     edge_index_0: List[int] = []

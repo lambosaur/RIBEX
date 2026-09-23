@@ -48,7 +48,12 @@ def log(message, newline=True, doPrint=True, doSave=True, indentation=0):
 
 ## General script parameters
 threads = 16
-webWorkerThreads = 32 #8->3/s (stable) , 16->3.5/s (unstable), 32->3s (unstable) 64->2/s (unstable), 128->3/s, 192->
+## Concurrent web workers for the per-protein InterPro/MobiDB fetches. The note
+## below already recorded 16 and 32 as unstable; in practice 32 makes EBI answer
+## HTTP 200 with a non-JSON body, which killed the whole worker pool. The callers
+## now retry with backoff, but 8 is the value that measured stable.
+## Override with RIBEX_WEB_WORKERS.
+webWorkerThreads = int(os.getenv("RIBEX_WEB_WORKERS", "8")) #8->3/s (stable) , 16->3.5/s (unstable), 32->3s (unstable) 64->2/s (unstable), 128->3/s, 192->
 bufferSize = 100 #mainly/only for dataset_raw generation...
 
 thresholdPos = 1

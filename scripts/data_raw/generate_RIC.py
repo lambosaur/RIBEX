@@ -92,8 +92,26 @@ RICcolumns = {  # file name (without extension) : (speciesID, [relevantColumns])
     # 9HYME - Chrysis elegans (not used)
     # "RBPbase_Ce_DescriptiveID": ( 212608, [ ])
     # YEAST - Saccharomyces cerevisiae (strain ATCC 204508 / S288c)
-    "RBPbase_Sc_DescriptiveID": (559292, ["RBPBASE000000020.1" "RBPBASE000000024.1"]),
+    # NOTE: these two accessions were written without a separating comma, so Python
+    # concatenated them into the single nonexistent column name
+    # "RBPBASE000000020.1RBPBASE000000024.1" and yeast silently contributed no
+    # positives at all.
+    "RBPbase_Sc_DescriptiveID": (559292, ["RBPBASE000000020.1", "RBPBASE000000024.1"]),
 }
+
+# Restrict which species get built, e.g. RIBEX_RIC_SPECIES=Hs for human only.
+# Unset means all of them (upstream behaviour). Building every species costs ~159k
+# per-protein API round trips; the paper's RIC benchmark only uses human.
+_species_filter = os.getenv("RIBEX_RIC_SPECIES", "").strip()
+if _species_filter:
+    _wanted = {s.strip() for s in _species_filter.split(",") if s.strip()}
+    RICcolumns = {
+        k: v for k, v in RICcolumns.items()
+        if k.replace("RBPbase_", "").replace("_DescriptiveID", "") in _wanted
+    }
+    if not RICcolumns:
+        raise RuntimeError(f"RIBEX_RIC_SPECIES={_species_filter!r} matched no RBPbase file")
+    log(f"[RIBEX_RIC_SPECIES] building only: {sorted(RICcolumns)}")
 
 
 def preprocessRIC(filePath, RICcolumns):
@@ -312,6 +330,11 @@ def getRIC(
         # relevant RBPbase columns were never resolved.
         # ("RBPbase_Ce_DescriptiveID.tsv", 212608),
     ]
+
+    # RICfiles is a separate hardcoded list from RICcolumns, so an active
+    # RIBEX_RIC_SPECIES filter has to be applied here too or preprocessRIC raises on
+    # the first excluded species.
+    RICfiles = [(f, t) for f, t in RICfiles if Path(f).stem in RICcolumns]
 
     Gene_IDs, Gene_Names, taxon_IDs, positiveCounts = [], [], [], []
     for fileName, taxonID in RICfiles:

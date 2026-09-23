@@ -36,9 +36,12 @@ parser.add_argument('-l', '--maxSeqLen', dest='maxSeqLen', action='store',
 parser.add_argument('-p', '--precision', dest='precision', action='store',
                     help='Model precision. Either f32, f16 or auto (for automatic mixed precision)',
                     default="auto")
+# No type= here: BooleanOptionalAction derives the value itself, and passing type=bool
+# was always meaningless. Python <=3.11 tolerated it; 3.12+ raises TypeError, which
+# made this script unrunnable on any current interpreter.
 parser.add_argument('-f', '--fsdp', dest='fsdp', action=argparse.BooleanOptionalAction,
                     help='Use Fully Sharded Data Parallel. Use this flag if your model is to big for your GPU and you want to offload also tp CPU',
-                    type=bool, default=False)
+                    default=False)
 
 args = parser.parse_args() #parse arguments
 
@@ -91,8 +94,11 @@ else:
     # Distributed Data Parallel
     url = "tcp://localhost:23456"
     #torch.distributed.init_process_group(backend="nccl", init_method=url, rank=0, world_size=1)
-    storePath = Path("/p/project/hai_ml4rg_rbp/Project_ml4rg/DDP_store")
-    #storePath = Path(os.getenv('FASTDATA',"/p/home/jusers/steinbauer1/juwels/"),"DDP_store")
+    # FileStore backing the single-process process group. This used to be a hardcoded
+    # JUWELS Booster path, which made the FSDP branch unusable anywhere else. Defaults
+    # under the configured storage root; override with FSDP_STORE_PATH.
+    storePath = Path(os.getenv("FSDP_STORE_PATH", str(DATA.joinpath("DDP_store"))))
+    storePath.parent.mkdir(parents=True, exist_ok=True)
     store = torch.distributed.FileStore(file_name=str(storePath), world_size=1)
     time.sleep(10)
     print("init_process_group", flush=True)
@@ -117,6 +123,15 @@ else:
     from torch.distributed.fsdp.wrap import enable_wrap, wrap
 
     # initialize the model with FSDP wrapper
+    # NOTE: this dict is built and then never passed -- the enable_wrap() call below
+    # takes only device_id, with "**fsdp_params" commented out. Left as-is on purpose:
+    # these are fairscale FSDP argument spellings, and torch.distributed.fsdp (what is
+    # imported above) rejects them -- it wants a MixedPrecision policy object, not
+    # mixed_precision=True, and a CPUOffload object, not cpu_offload=True. So enabling
+    # it means translating the arguments, not just uncommenting them. Note also that
+    # with cpu_offload disabled this branch only sharded across ranks, which does not
+    # help a single-GPU run: it would not have solved the 15B memory problem it was
+    # written for. The working offload implementation is the `if False:` block below.
     fsdp_params = dict(
        mixed_precision=True,
        device_id ="cuda",
@@ -127,7 +142,7 @@ else:
     print("Wrapping", flush=True)
     with enable_wrap(wrapper_cls=FullyShardedDataParallel, device_id ="cuda:0" ):# **fsdp_params):
 
-        model, alphabet, repr_layer, input_emb_dim = getModel(LM_name=LM_name)
+        model, alphabet, repr_layer, input_emb_dim = getModel(LM_name=LM_name, device=device)
         #model, vocab = esm.pretrained.load_model_and_alphabet_core(
         #    LM_name, model_data, regression_data
         #)

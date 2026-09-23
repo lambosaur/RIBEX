@@ -48,6 +48,15 @@ params = {}
 for key, value in args._get_kwargs():
     params[key] = value
 
+# Bind the parsed arguments to module-level names too. Everything below this point
+# refers to them bare (LM_name, device, precision, maxSeqLen, fsdp) rather than
+# through params[...], so without these the module raises NameError at line 68.
+LM_name = params["LM_name"]
+device = params["device"]
+precision = params["precision"]
+maxSeqLen = params["maxSeqLen"]
+fsdp = params["fsdp"]
+
 # Print/Log paramaters
 log("Parameters:")
 for key in params.keys():

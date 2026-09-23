@@ -8,9 +8,37 @@ sys.path.append(str(Path(".").absolute()))
 from scripts.initialize import *
 initialize(__file__)
 
-from esm.pretrained import esm1b_t33_650M_UR50S, esm2_t33_650M_UR50D, esm2_t36_3B_UR50D, esm2_t48_15B_UR50D #the ESM2 model
+from esm.pretrained import (
+    esm1b_t33_650M_UR50S,
+    esm2_t6_8M_UR50D,
+    esm2_t12_35M_UR50D,
+    esm2_t30_150M_UR50D,
+    esm2_t33_650M_UR50D,
+    esm2_t36_3B_UR50D,
+    esm2_t48_15B_UR50D,
+) #the ESM2 models
+import re
 import torch
 torch.hub.set_dir(TORCH_MODEL_CACHE)
+
+# HuggingFace repo backing the ProtT5 entry in pretrainedModelInfos.
+PROTT5_REPO = "Rostlab/prot_t5_xl_uniref50"
+
+
+def _prepare_prott5_sequence(sequence):
+    """Format one amino-acid sequence the way ProtT5 expects.
+
+    ProtT5 was trained on whitespace-separated residues with the rare or ambiguous
+    amino acids U, Z, O and B mapped to X (Elnaggar et al. 2022). Returns "" when
+    nothing is left after cleaning, which the caller treats as "skip this protein".
+    """
+    if sequence is None:
+        return ""
+    cleaned = re.sub(r"\s+", "", str(sequence)).upper()
+    cleaned = re.sub(r"[UZOB]", "X", cleaned)
+    if cleaned == "":
+        return ""
+    return " ".join(cleaned)
 
 
 # structure= LM_name : ( #layers, #million_params, dataset, embedding_dim)
@@ -54,6 +82,30 @@ def getModel(LM_name, device):
             LM, alphabet = esm2_t48_15B_UR50D()
             repr_layer = 48
             input_emb_dim = 200000#5120 #TODO: what is te actual size?
+        case "esm2_t30_150M_UR50D": #ESM2 t30 150M
+            LM, alphabet = esm2_t30_150M_UR50D()
+            repr_layer = 30
+            input_emb_dim = 200000
+        case "esm2_t12_35M_UR50D": #ESM2 t12 35M
+            LM, alphabet = esm2_t12_35M_UR50D()
+            repr_layer = 12
+            input_emb_dim = 200000
+        case "esm2_t6_8M_UR50D": #ESM2 t6 8M -- small enough for a quick smoke test
+            LM, alphabet = esm2_t6_8M_UR50D()
+            repr_layer = 6
+            input_emb_dim = 200000
+        case "protT5_xl_uniref50": #ProtT5-XL, encoder only
+            # Imported lazily: an ESM-only run should not pay for transformers.
+            from transformers import T5EncoderModel, T5Tokenizer
+            # generate.py names this second return value "helper" and uses it as the
+            # tokenizer on the ProtT5 path, where ESM runs use it as the alphabet.
+            alphabet = T5Tokenizer.from_pretrained(PROTT5_REPO, do_lower_case=False)
+            LM = T5EncoderModel.from_pretrained(PROTT5_REPO)
+            repr_layer = 24
+            # Same convention as the ESM branches: this bounds sequence length, not
+            # embedding width, despite the name. ProtT5 uses relative position
+            # embeddings and so has no hard length cap.
+            input_emb_dim = 200000
         case _: #default/fallthrough
             raise RuntimeError(f"Unknown language model \"{LM_name}\"")
     return LM.to(device), alphabet, repr_layer, input_emb_dim

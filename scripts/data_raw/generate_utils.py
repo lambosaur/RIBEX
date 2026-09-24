@@ -125,21 +125,31 @@ class Cache:
 
     # get value from cache
     def get(self, key):
+        # NOTE: this method used to read the file, populate self.content, and then
+        # fall off the end -- implicitly returning None on every hit. Callers treat
+        # None as "not cached", so the cache was write-only and every run re-fetched
+        # every protein from the API. Restoring the return is what makes a re-run
+        # resume instead of starting over.
         key = key.replace("/", "_").replace("\\", "_")  # replace slashes with underscore
         if not key in self.existingKeys:  # not in cache
             return None
-        else:
-            filePath = self.folderPath.joinpath(key)
-            with filePath.open("r") as f:
-                lines = f.read()
-                d = json.loads(lines)
+        if key in self.content:  # already read in this process
+            return self.content[key]
 
-                if type(d) == dict:
-                    key = list(d.keys())[0]
-                    self.content[key] = d[key]
-                else:  # something went wrong. get the file lines
-                    # log(f"{key}")
-                    log(f"{filePath} lines: {d}")
+        filePath = self.folderPath.joinpath(key)
+        with filePath.open("r") as f:
+            d = json.loads(f.read())
+
+        if type(d) == dict:
+            storedKey = list(d.keys())[0]
+            value = d[storedKey]
+            self.content[storedKey] = value
+            return value
+
+        # something went wrong; treat a malformed entry as a miss rather than
+        # returning garbage, so the caller re-fetches and rewrites it
+        log(f"{filePath} lines: {d}")
+        return None
 
 
 # get the UniProt name suffix for a given taxon ID
@@ -236,6 +246,34 @@ def getProtein_InterPro(ID, IPR_Annotation_Cache, IPR_Protein_Cache, IPR_Protein
         output = IPR_ProteinByName_Cache.get(ID)
     else:
         output = IPR_Protein_Cache.get(ID)
+
+    # Rebuild the 6-tuple this function contracts to return.
+    #
+    # The cache stores only FIVE fields, because the sixth is the cache key itself,
+    # and the two caches drop a different one (see generate_RIC.py:249-265):
+    #     IPR_Protein_Cache        key=uniprodID -> (RBP_Name, taxID, seq, annots, negOK)
+    #     IPR_ProteinByName_Cache  key=RBP_Name  -> (uniprodID, taxID, seq, annots, negOK)
+    # while a cache MISS falls through and builds a six-field tuple that the caller
+    # unpacks as six. A hit would therefore have raised ValueError -- which is why
+    # this never surfaced: Cache.get() used to return None unconditionally, so the
+    # hit path was dead code and every protein was re-fetched from the API.
+    if output is not None and not isinstance(output, int):
+        # JSON has no tuple type, so a round-tripped annotation record comes back as
+        # a list. The annotations field is serialised into the raw TSV with repr(),
+        # so without this a cached protein would write "[[98, 316, ...]]" where a
+        # freshly fetched one writes "[(98, 316, ...)]" -- same data, different bytes.
+        output = list(output)
+        for i, field in enumerate(output):
+            if isinstance(field, list) and field and isinstance(field[0], list):
+                output[i] = [tuple(rec) for rec in field]
+        if len(output) == 5:
+            if byName:
+                uniprodID, taxID, seq, annotations, negOK = output
+                output = (uniprodID, ID, taxID, seq, annotations, negOK)
+            else:
+                RBP_Name, taxID, seq, annotations, negOK = output
+                output = (ID, RBP_Name, taxID, seq, annotations, negOK)
+        return tuple(output), IPR_Annotation_Cache_update
 
     if output == None:  # not in cache
         # url = root+f"protein/reviewed/{accession}"

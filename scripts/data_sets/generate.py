@@ -21,6 +21,18 @@ from scripts.initialize import *
 
 dataSetNames = { "bressin19", "RIC", "InterPro"}
 
+# Every name above is loaded eagerly below, so building one benchmark still required
+# the raw tables of all three -- each of which costs tens of thousands of per-protein
+# API calls. RIBEX_DATASETS restricts the set, e.g. RIBEX_DATASETS=RIC.
+_datasets_filter = os.getenv("RIBEX_DATASETS", "").strip()
+if _datasets_filter:
+    _wanted = {d.strip() for d in _datasets_filter.split(",") if d.strip()}
+    unknown = _wanted - dataSetNames
+    if unknown:
+        raise RuntimeError(f"RIBEX_DATASETS: unknown dataset(s) {sorted(unknown)}; known: {sorted(dataSetNames)}")
+    dataSetNames = _wanted
+    log(f"[RIBEX_DATASETS] building only: {sorted(dataSetNames)}")
+
 #Load datasets
 dataSetsRaw = {}
 for datasetName in dataSetNames:

@@ -7,7 +7,21 @@ from scripts.initialize import *
 import subprocess
 initialize(__file__)
 
-for dataset_name in ["bressin19", "InterPro", "RIC"]:
+# Same RIBEX_DATASETS filter as data_sets/generate.py: clustering every benchmark
+# needs every raw table to exist, and each one costs tens of thousands of API calls.
+_datasets = ["bressin19", "InterPro", "RIC"]
+_filter = os.getenv("RIBEX_DATASETS", "").strip()
+if _filter:
+    _wanted = {d.strip() for d in _filter.split(",") if d.strip()}
+    _unknown = _wanted - set(_datasets)
+    if _unknown:
+        raise RuntimeError(
+            f"RIBEX_DATASETS: unknown dataset(s) {sorted(_unknown)}; known: {_datasets}"
+        )
+    _datasets = [d for d in _datasets if d in _wanted]
+    print(f"[RIBEX_DATASETS] clustering only: {_datasets}")
+
+for dataset_name in _datasets:
     print(f"Processing dataset: {dataset_name}")
     tsv_file = DATA_RAW.joinpath(dataset_name + ".tsv")
     fasta_file = DATA_RAW.joinpath(dataset_name + ".fasta")

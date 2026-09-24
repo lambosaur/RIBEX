@@ -151,7 +151,9 @@ def main():
             per_device_eval_batch_size=per_device_bs,
             num_train_epochs=params["lora_num_train_epochs"], # TODO: tune?
             weight_decay=params["lora_weight_decay"],#params["weight_decay"],
-            evaluation_strategy="epoch",
+            # Renamed from evaluation_strategy in transformers 4.46; the old name is
+            # rejected outright rather than deprecated, so it is a hard break.
+            eval_strategy="epoch",
             save_strategy="epoch",
             load_best_model_at_end=True,
             greater_is_better=True,
@@ -161,7 +163,7 @@ def main():
             logging_first_step=False,
             logging_steps=200,
             save_total_limit=7,
-            no_cuda=False,
+            use_cpu=False,  # was no_cuda=, removed in transformers 4.46
             seed=params["seed"],
             gradient_checkpointing=False,
             fp16=True, # to support mixed precision training

@@ -1103,7 +1103,9 @@ class WeightedLossTrainer(Trainer):
         super().__init__(*args, **kwargs)
         self.class_weights = None
 
-    def compute_loss(self, model, inputs, return_outputs=False):
+    # **kwargs absorbs num_items_in_batch, which transformers 4.46+ passes to every
+    # compute_loss override. Without it the Trainer raises on the first step.
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         outputs = model(**inputs)
         logits = outputs.get('logits')
         labels = inputs.get('labels')

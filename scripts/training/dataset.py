@@ -3,7 +3,8 @@ from torch.utils.data import Dataset
 import pickle
 from pathlib import Path
 import torch
-from datasets import DatasetDict
+# (removed: `from datasets import DatasetDict` -- imported but never used, and it
+#  pulled the whole HuggingFace datasets package in as a hard import dependency)
 from sklearn.model_selection import train_test_split
 import sys
 sys.path.append(str(Path(".").absolute()))

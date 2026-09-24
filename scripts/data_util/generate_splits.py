@@ -171,8 +171,16 @@ def main():
     # the constraint is simply empty -- documented rather than silently assumed.
     pre_path = DATA_SETS.joinpath(ft_name.replace("fine-tuning", "pre-training"))
     pretrain_train_groups = set()
+    # Existence is not enough: the pre-training set is "all species EXCEPT human", so
+    # a human-only build writes a real but EMPTY pickle. Splitting that raises
+    # "Found array with 0 sample(s)" inside GroupShuffleSplit.
+    dataset_pre = None
     if pre_path.exists():
         dataset_pre = build_dataset(args.model, pre_path, args.lm_name, args.emb_name)
+        if len(dataset_pre.dataSet_df) == 0:
+            log(f"\tpre-training pickle at {pre_path} is empty; held-out drawn from all groups")
+            dataset_pre = None
+    if dataset_pre is not None:
         pre_groups = attach_groups(dataset_pre, args.emb_name)
         pre_idx = np.arange(len(dataset_pre.dataSet_df))
         gss = GroupShuffleSplit(n_splits=1, test_size=args.test_size, random_state=args.seed)

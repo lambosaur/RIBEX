@@ -60,7 +60,29 @@ for datasetRawName in dataSetsRaw.keys():
 ### CHECK EMBEDDINGS ###
 
 log(f"Filtering raw datasets by embedding existence")
-relevantLMs = ["esm1b_t33_650M_UR50S"] #TODO, "esm2_t33_650M_UR50D", "esm2_t36_3B_UR50D", "esm2_t48_15B_UR50D"] 
+relevantLMs = ["esm1b_t33_650M_UR50S"] #TODO, "esm2_t33_650M_UR50D", "esm2_t36_3B_UR50D", "esm2_t48_15B_UR50D"]
+
+# This filter exists to keep model comparisons fair: every compared model must see
+# the same genes, so a gene missing an embedding for ANY compared backbone is dropped
+# from all of them. That makes it mandatory for the paper's ablations -- and pointless
+# for training a single model, where it would only discard usable proteins.
+#
+# It was also hardcoded to ESM1b, which the LoRA configuration never uses, so a
+# LoRA-only run had to generate ~20 GB of embeddings from an unused backbone purely
+# to pass this gate.
+#
+# RIBEX_EMBEDDING_LMS overrides the list; setting it to "none" skips the filter.
+# Skipping is only safe when split generation and training also skip it, so that the
+# row indices in the split files address the same dataframe training sees. Both do:
+# LoraDataset and DataSet_PE filter only when the embedding folder actually exists.
+_lm_filter = os.getenv("RIBEX_EMBEDDING_LMS", "").strip()
+if _lm_filter:
+    if _lm_filter.lower() == "none":
+        relevantLMs = []
+        log("[RIBEX_EMBEDDING_LMS] skipping the embedding-existence filter entirely")
+    else:
+        relevantLMs = [lm.strip() for lm in _lm_filter.split(",") if lm.strip()]
+        log(f"[RIBEX_EMBEDDING_LMS] filtering on: {relevantLMs}")
 
 for datasetRawName in dataSetsRaw.keys():
     log(f"\t{datasetRawName}")
@@ -79,9 +101,17 @@ for datasetRawName in dataSetsRaw.keys():
 
         missingIDs.update(missing)
 
+    if not relevantLMs:
+        log(f"\t\tno embedding filter applied; keeping all {len(required)} proteins")
+        continue
+
     print(f"\t\tTotal missing: { (len(missingIDs)/(len(required))) * 100:.02f}% ({len(missingIDs)} entries)")
 
-    existing = required-missing
+    # NOTE: uses `missing` (the last LM's set) rather than `missingIDs` (the union
+    # over all LMs). With a single entry in relevantLMs these coincide, which is why
+    # it has never mattered; with several it would silently keep proteins missing
+    # from every backbone but the last.
+    existing = required - missingIDs
     selector = [(ID in existing)  for ID in list(baseDataSets[datasetRawName]["Gene_ID"])]
 
     baseDataSets[datasetRawName] = baseDataSets[datasetRawName][selector]

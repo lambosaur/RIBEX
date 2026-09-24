@@ -81,7 +81,13 @@ def filterProteins(datasetRaw):
 
         # Check positive flag
         positive = datasetRaw.at[i, "positive"]
-        if pd.isnull(positive) == True or positive == []:
+        # `positive == []` is a numpy-version trap: this value is a numpy bool scalar,
+        # and older numpy evaluated `np.True_ == []` to a plain False. Current numpy
+        # broadcasts against the empty list and returns an EMPTY ARRAY, whose truth
+        # value raises "The truth value of an empty array is ambiguous". Test for an
+        # empty container explicitly, which is what the check meant.
+        isEmptyContainer = isinstance(positive, (list, tuple, np.ndarray)) and len(positive) == 0
+        if pd.isnull(positive) is True or isEmptyContainer:
             issueCounter["No certain positive flag"] += 1
             filteredIDs.append(i)
 
@@ -135,7 +141,7 @@ def generateDataset(baseDataset, taxons=None, allBut=False, sequenceLength=None,
             selectorList = [(taxon_ID in taxons) for taxon_ID in subset.taxon_ID]
         subset = subset.loc[selectorList]
         before, after = len(selectorList), sum(selectorList)
-        log(f"\t\t{before} -> {after} ({(after/before)*100:.2f}%)")
+        log(f"\t\t{before} -> {after} ({(after/before)*100:.2f}%)" if before else f"\t\t{before} -> {after} (empty input)")
 
     # filter for sequence length
     if sequenceLength != None:
@@ -150,7 +156,7 @@ def generateDataset(baseDataset, taxons=None, allBut=False, sequenceLength=None,
             selectorList.append(select)
         subset = subset.loc[selectorList]
         before, after = len(selectorList), sum(selectorList)
-        log(f"\t\t{before} -> {after} ({(after/before)*100:.2f}%)")
+        log(f"\t\t{before} -> {after} ({(after/before)*100:.2f}%)" if before else f"\t\t{before} -> {after} (empty input)")
 
     # filter for annotation type
     if annotationTypes != None:
@@ -168,7 +174,7 @@ def generateDataset(baseDataset, taxons=None, allBut=False, sequenceLength=None,
             selectorList.append(select)
         subset = subset.loc[selectorList]
         before, after = len(selectorList), sum(selectorList)
-        log(f"\t\t{before} -> {after} ({(after/before)*100:.2f}%)")
+        log(f"\t\t{before} -> {after} ({(after/before)*100:.2f}%)" if before else f"\t\t{before} -> {after} (empty input)")
 
     return subset
 

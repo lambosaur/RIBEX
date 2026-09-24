@@ -46,6 +46,13 @@ def get_json_with_retry(url, attempts=6, timeout=30, backoffSeconds=3):
         try:
             ret = requests.get(url, timeout=timeout)
             if ret.status_code != 200:
+                # 5xx and 429 are transient: the server is overloaded or throttling,
+                # and the same request will usually succeed shortly. Only a 4xx is a
+                # statement about the request itself and worth returning immediately.
+                if ret.status_code >= 500 or ret.status_code == 429:
+                    if attempt < attempts - 1:
+                        time.sleep(backoffSeconds * (2 ** attempt))
+                        continue
                 return ret.status_code
             return json.loads(ret.text)
         except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
@@ -255,7 +262,11 @@ def getProtein_InterPro(ID, IPR_Annotation_Cache, IPR_Protein_Cache, IPR_Protein
         while next_url:
             j = get_json_with_retry(next_url)
             if isinstance(j, int):
-                raise RuntimeError(f"InterPro entries fetch failed: {j} {next_url}")
+                # Do NOT raise: this runs inside a Pool.map over tens of thousands of
+                # proteins, so one unavailable accession would discard the whole run.
+                # Return the code; the caller's int branch means "skip this protein".
+                log(f"getProtein_InterPro({ID}): entries fetch failed {j} -> skipping protein")
+                return j
             for item in j.get("results", []):
                 md = item.get("metadata", {})
                 acc = md.get("accession")

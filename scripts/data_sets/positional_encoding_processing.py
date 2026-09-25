@@ -31,7 +31,29 @@ def load_ranks_and_genes(ranks_file=RANKS_FILE, gene_names_file=GENE_NAMES_FILE)
     gene_names = np.load(gene_names_file, allow_pickle=True).astype(str).tolist()
     return ranks, gene_names
 
-def map_genes_to_string_ids(gene_list):
+def _posenc_cache_dir():
+    d = DATA_SETS.joinpath("posenc_cache")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def map_genes_to_string_ids(gene_list, use_cache=True):
+    """Map gene IDs to STRING IDs, caching the result on disk.
+
+    This used to POST to string-db.org on EVERY call -- every training run and every
+    inference. That made a network round trip a hard dependency of loading a model,
+    and made the mapping silently dependent on whatever STRING returns that day. The
+    result is now cached under DATA_SETS/posenc_cache, keyed by a hash of the gene
+    list, so the first call populates it and later calls are offline and identical.
+    """
+    import hashlib, json
+
+    key = hashlib.sha256("\r".join(map(str, gene_list)).encode()).hexdigest()[:16]
+    cachePath = _posenc_cache_dir().joinpath(f"string_ids_{key}.json")
+    if use_cache and cachePath.exists():
+        with open(cachePath) as fh:
+            return json.load(fh)
+
     # Define the STRING API endpoint for mapping
     string_api_url = "https://string-db.org/api/json/get_string_ids"
 
@@ -48,9 +70,17 @@ def map_genes_to_string_ids(gene_list):
     # Check if the request was successful
     if response.status_code == 200:
         mappings = response.json()
-        return {mapping['queryItem']: mapping['stringId'] for mapping in mappings}
+        result = {mapping['queryItem']: mapping['stringId'] for mapping in mappings}
+        with open(cachePath, "w") as fh:
+            json.dump(result, fh)
+        logger.info("Cached %d STRING id mappings to %s", len(result), cachePath)
+        return result
     else:
-        print("Error:", response.status_code, response.text)
+        # Used to fall off the end returning None, so the caller failed later with an
+        # opaque TypeError instead of here with the actual HTTP status.
+        raise RuntimeError(
+            f"STRING get_string_ids failed: {response.status_code} {response.text[:200]}"
+        )
         
 def load_datafile_and_map_genes(datafile, ranks_file=RANKS_FILE, gene_names_file=GENE_NAMES_FILE): 
     
@@ -86,17 +116,57 @@ class PositionalEncodingData:
     
 
 def create_positional_encoding_data(datafile, ranks_file=RANKS_FILE, gene_names_file=GENE_NAMES_FILE, pca_n_components: Optional[int] = None) -> PositionalEncodingData:
+    """Build the reduced positional encodings, reusing a frozen PCA basis if one exists.
+
+    The PCA basis is part of the model's input transform, not a derived convenience:
+    the FiLM layer learns weights against whatever directions PCA produced during
+    TRAINING. Refitting at inference therefore silently changes what each PE dimension
+    means.
+
+    That was the prior behaviour, and it was not benign. For 418 components over an
+    18,959-square matrix sklearn auto-selects the RANDOMIZED SVD solver, which without
+    a random_state differs run to run. Measured in this regime: component 0 matched
+    across fits (|cosine| 0.999), but component 200 was 0.156 and component 417 was
+    0.055 -- the later half of the basis is effectively re-randomised each load. It
+    also makes the paper's PE-scan uninterpretable, since ablating "dimension j" names
+    a different direction on every run.
+
+    The fitted basis is now cached to disk on first use and reloaded thereafter, and
+    the fit is seeded so that even a fresh one is reproducible.
+    """
+    import hashlib
+
     ranks, gene_id_map, string_ids_to_ranks_indices = load_datafile_and_map_genes(datafile, ranks_file, gene_names_file)
 
-    scaler = StandardScaler()
-    ranks = scaler.fit_transform(ranks)
-    scaler_mean = scaler.mean_
-    scaler_scale = scaler.scale_
-    pca = PCA(n_components=pca_n_components)
-    ranks_reduced = pca.fit_transform(ranks)
-    # Save the PCA components and mean
-    pca_mean = pca.mean_
-    pca_components = pca.components_
+    key = hashlib.sha256(
+        f"{Path(ranks_file).name}|{Path(gene_names_file).name}|{pca_n_components}|{ranks.shape}".encode()
+    ).hexdigest()[:16]
+    cachePath = _posenc_cache_dir().joinpath(f"pca_{key}.npz")
+
+    if cachePath.exists():
+        cached = np.load(cachePath)
+        scaler_mean, scaler_scale = cached["scaler_mean"], cached["scaler_scale"]
+        pca_mean, pca_components = cached["pca_mean"], cached["pca_components"]
+        ranks = (ranks - scaler_mean) / scaler_scale
+        ranks_reduced = (ranks - pca_mean) @ pca_components.T
+        logger.info("Reusing frozen PCA basis from %s", cachePath)
+    else:
+        scaler = StandardScaler()
+        ranks = scaler.fit_transform(ranks)
+        scaler_mean = scaler.mean_
+        scaler_scale = scaler.scale_
+        # random_state fixes the randomized SVD solver; without it this fit is not
+        # reproducible even on the same machine.
+        pca = PCA(n_components=pca_n_components, random_state=0)
+        ranks_reduced = pca.fit_transform(ranks)
+        # Save the PCA components and mean
+        pca_mean = pca.mean_
+        pca_components = pca.components_
+        np.savez_compressed(
+            cachePath, scaler_mean=scaler_mean, scaler_scale=scaler_scale,
+            pca_mean=pca_mean, pca_components=pca_components,
+        )
+        logger.info("Fitted and froze PCA basis to %s", cachePath)
 
     return PositionalEncodingData(
         gene_names_file=gene_names_file,

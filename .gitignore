@@ -60,3 +60,9 @@ resutsl_query1.pkl
 *.jpg
 *.jpeg
 !RIBEX_architecture.png
+
+## Training run outputs. train.py's TrainingArguments output_dir is RELATIVE, so a
+## run writes its checkpoints, wandb logs and tensorboard events into the repo
+## itself. They are run artefacts, not source.
+Lora-lora-binding-sites*/
+wandb/

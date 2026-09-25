@@ -273,7 +273,16 @@ def getMetrics(preds, gt_labels: torch.tensor = None, prefix="", is_harmonic_mea
     #print(f"metricsDict:\n{pformat(metricsDict)}")
 
     # Area under curves
-    auc.update(recall, precision),  # Area under PRecision Recall curve
+    #
+    # pr_curve emits precision = NaN at the highest threshold, where nothing is
+    # predicted positive and precision is 0/0. The trapezoidal AUC then propagates
+    # that NaN, so AUPRC came back NaN on EVERY epoch. That is not merely a reporting
+    # problem: AUPRC is metric_for_best_model, and NaN compares False against
+    # everything, so best-checkpoint selection and early stopping both silently
+    # stopped working -- the last epoch was exported regardless of quality, and
+    # patience never triggered. Drop the non-finite points before integrating.
+    finiteMask = torch.isfinite(precision) & torch.isfinite(recall)
+    auc.update(recall[finiteMask], precision[finiteMask])  # Area under Precision-Recall curve
     AUPRC = auc.compute()[0].tolist()
     auc.reset()
     #print(f"AUPRC:{AUPRC}")

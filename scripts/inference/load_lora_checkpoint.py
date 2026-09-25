@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from typing import Dict, Optional, Tuple, Union
 
@@ -52,6 +53,19 @@ def load_lora_checkpoint(
     else:
         tokenizer = AutoTokenizer.from_pretrained(lm_repo, trust_remote_code=trust_remote_code)
 
+    # Guard rather than mis-load: the T5 path needs T5EncoderModel, not
+    # AutoModelForSequenceClassification. Older checkpoints predate backbone_arch, so
+    # fall back to sniffing the repo name.
+    arch = metadata.get("backbone_arch")
+    if arch is None:
+        arch = "t5" if "prot_t5" in str(lm_repo).lower() else "esm"
+    if arch == "t5":
+        raise NotImplementedError(
+            f"Checkpoint {checkpoint_dir} was trained on a T5 backbone ({lm_repo}). "
+            "The loader only reconstructs ESM backbones; the T5 classification wrapper "
+            "lives nested inside utils.getLatestModel and is not importable. Hoist it "
+            "to module level before loading ProtT5 checkpoints."
+        )
     base_model = AutoModelForSequenceClassification.from_pretrained(
         lm_repo,
         trust_remote_code=trust_remote_code,
@@ -66,6 +80,14 @@ def load_lora_checkpoint(
     pe_dim = metadata.get("pe_dim")
     head_state_file = metadata.get("esm_head_state")
     if uses_positional or head_state_file:
+        # `pe_dim or 2` silently disables FiLM: the conditioning is skipped unless
+        # pe_dimension > 2 (utils.py:330). A checkpoint that used PE but lost the key
+        # would load as a sequence-only model without saying so.
+        if uses_positional and not pe_dim:
+            raise RuntimeError(
+                "Checkpoint reports uses_positional_encoding but has no pe_dim. "
+                "Loading it would silently disable FiLM conditioning."
+            )
         model = EsmWithPE(model, pe_dim or 2, num_labels=num_labels, p_pe_drop=0.0)
         if head_state_file:
             head_pkg = torch.load(checkpoint_dir / head_state_file, map_location="cpu")
@@ -104,7 +126,13 @@ def load_finetune_dataset(
     else:
         dataset_path = Path(metadata["dataset_paths"]["fine_tuning"])
 
-    max_length = metadata.get("tokenizer_max_length", 1000)
+    # The trainer builds LoraDataset with max_length=1500 (utils.py:586). A default of
+    # 1000 here would truncate every protein 500 residues earlier than it was trained
+    # on, changing predictions rather than failing, so warn when the key is absent.
+    if "tokenizer_max_length" not in metadata:
+        print("[WARN] checkpoint metadata has no tokenizer_max_length; assuming 1500 "
+              "to match the trainer. Predictions depend on this.")
+    max_length = metadata.get("tokenizer_max_length", 1500)
     dataset = LoraDataset(dataset_path, tokenizer, max_length=max_length)
 
     if include_positional and metadata.get("uses_positional_encoding", False):
@@ -116,7 +144,20 @@ def load_finetune_dataset(
             pe_matrix = build_pe_matrix_for_dataset(dataset, pkg, use_pca=True)
             dataset.set_positional_encodings(pe_matrix)
         except Exception as e:
-            print(f"Warning: Could not load positional encodings for dataset {dataset_path}: {e}")
+            # Do NOT continue silently. Positional encodings are the model's second
+            # input and the paper's central contribution; running without them turns
+            # RIBEX into a sequence-only classifier that still reports itself as a
+            # fully conditioned model. Nothing downstream can tell the difference.
+            # Set RIBEX_ALLOW_MISSING_PE=1 to opt into the old degrade-and-warn
+            # behaviour deliberately.
+            if os.getenv("RIBEX_ALLOW_MISSING_PE") == "1":
+                print(f"Warning: continuing WITHOUT positional encodings for {dataset_path}: {e}")
+            else:
+                raise RuntimeError(
+                    f"Could not build positional encodings for {dataset_path}: {e}\n"
+                    "The model would silently degrade to sequence-only. Set "
+                    "RIBEX_ALLOW_MISSING_PE=1 if that is genuinely what you want."
+                ) from e
 
     split_indices: Dict[str, torch.Tensor] = {}
     

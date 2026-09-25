@@ -1510,6 +1510,12 @@ def save_final_lora_checkpoint(
         "trust_remote_code": params.get("trust_remote_code", False),
         "pe_dim": getattr(trained_model, "pe_dimension", None),
         "num_labels": getattr(trained_model, "num_labels", None),
+        # Records which backbone class built this checkpoint. Without it a ProtT5
+        # checkpoint is indistinguishable from an ESM one, and the reader hardcodes
+        # AutoModelForSequenceClassification -- so ProtT5 models could be written but
+        # never loaded back.
+        "backbone_arch": ("t5" if "prot_t5" in str(params.get("LM_path", "")).lower()
+                          or "prott5" in str(params.get("LM_name", "")).lower() else "esm"),
         "uses_positional_encoding": uses_positional,
         "tokenizer_max_length": tokenizer_max_length,
         "adapter_subdir": "adapter",

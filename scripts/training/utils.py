@@ -296,6 +296,7 @@ class EsmWithPE(nn.Module):
         attention_mask=None,
         positional_encoding=None,
         labels=None,                # <-- keep labels so Trainer doesn’t drop them
+        return_representations=False,
         **kw,
     ):
         out = self.base_model(
@@ -325,6 +326,7 @@ class EsmWithPE(nn.Module):
             denom = m.sum(dim=1).clamp_min(1e-6)
             h = (hidden_state * m).sum(dim=1) / denom
         h = self.norm(h)
+        pooled_pre_film = h
 
         # FiLM from PE (safe against NaNs/Inf in PE)
         if positional_encoding is not None and self.pe_dimension > 2:
@@ -339,6 +341,23 @@ class EsmWithPE(nn.Module):
         loss = None
         if labels is not None:
             loss = F.cross_entropy(logits.view(-1, self.num_labels), labels.view(-1))
+
+        if return_representations:
+            # The three representations this model computes and would otherwise
+            # discard. Returned only on request, so training and inference are
+            # unchanged:
+            #   per_residue [B, L, H] LoRA-adapted token states, pre-pooling. Index 0
+            #                         is BOS, so residue i sits at position i+1.
+            #   pooled      [B, H]    masked mean over non-pad tokens, after LayerNorm,
+            #                         BEFORE FiLM -- sequence-only.
+            #   film        [B, H]    after PE conditioning. Equals `pooled` when no PE
+            #                         is supplied or pe_dimension <= 2.
+            return SequenceClassifierOutput(
+                loss=loss,
+                logits=logits,
+                hidden_states=out.hidden_states,
+                attentions=out.attentions,
+            ), {"per_residue": hidden_state, "pooled": pooled_pre_film, "film": h}
 
         return SequenceClassifierOutput(
             loss=loss,

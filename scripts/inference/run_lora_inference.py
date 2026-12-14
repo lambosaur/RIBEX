@@ -100,6 +100,7 @@ def alanine_scan(
     max_length: int,
     batch_size: int,
     base_probability: float,
+    base_margin: float,
     max_length_allowed: int,
 ) -> List[Dict]:
     if len(sequence) > max_length_allowed:
@@ -149,8 +150,14 @@ def alanine_scan(
         with torch.no_grad():
             outputs = model(**kwargs)
             probs = torch.softmax(outputs.logits, dim=-1)[:, 1].cpu().numpy()
+            # Also keep the margin logit. A probability delta is uninformative once the
+            # model is saturated -- at P=0.999 a genuinely important window can only move
+            # the probability by ~1e-3, which is indistinguishable from noise. The logit
+            # margin has no ceiling and stays sensitive exactly where the probability
+            # stops being.
+            margins = (outputs.logits[:, 1] - outputs.logits[:, 0]).float().cpu().numpy()
 
-        for (start, length, original_window, mutated_seq), prob in zip(chunk, probs):
+        for (start, length, original_window, mutated_seq), prob, margin in zip(chunk, probs, margins):
             results.append(
                 {
                     "start": start,
@@ -160,6 +167,8 @@ def alanine_scan(
                     "mutated_window": "A" * length,
                     "probability": float(prob),
                     "delta": float(prob - base_probability),
+                    "margin": float(margin),
+                    "delta_margin": float(margin - base_margin),
                 }
             )
 
@@ -296,6 +305,9 @@ def main():
             outputs = model(**batch)
             probs = torch.softmax(outputs.logits, dim=-1)[:, 1].cpu().numpy()
             logits_pos = outputs.logits[:, 1].detach().cpu().numpy()
+            # margin = logit(positive) - logit(negative); unbounded, so it stays
+            # informative where the probability has saturated.
+            margins_base = (outputs.logits[:, 1] - outputs.logits[:, 0]).float().cpu().numpy()
 
             for local_idx, global_idx in enumerate(batch_indices):
                 row = dataset_df.iloc[global_idx]
@@ -303,6 +315,7 @@ def main():
                 label = int(row["positive"])
                 sequence = dataset.sequences[global_idx]
                 base_prob = float(probs[local_idx])
+                base_margin = float(margins_base[local_idx])
                 base_records.append(
                     {
                         "index": global_idx,
@@ -332,6 +345,7 @@ def main():
                         max_length=max_length,
                         batch_size=batch_size,
                         base_probability=base_prob,
+                        base_margin=base_margin,
                         max_length_allowed=args.alanine_max_length,
                     )
                     for entry in scan_results:
@@ -340,6 +354,7 @@ def main():
                                 "Gene_ID": gene_id,
                                 "index": global_idx,
                                 "base_probability": base_prob,
+                                "base_margin": base_margin,
                             }
                         )
                         alanine_records.append(entry)
